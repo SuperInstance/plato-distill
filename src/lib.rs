@@ -154,7 +154,11 @@ impl DistillationPipeline {
         self.history
             .iter()
             .filter(|r| r.to_level == level)
-            .min_by(|a, b| a.loss.partial_cmp(&b.loss).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| {
+                a.loss
+                    .partial_cmp(&b.loss)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .cloned()
     }
 
@@ -184,7 +188,12 @@ impl DistillationPipeline {
     }
 
     pub fn is_ready_for_promotion(&self, level: u8, threshold: f64) -> bool {
-        let count = self.stats.samples_by_level.get(&level).copied().unwrap_or(0);
+        let count = self
+            .stats
+            .samples_by_level
+            .get(&level)
+            .copied()
+            .unwrap_or(0);
         if (count as usize) < self.config.min_samples {
             return false;
         }
@@ -195,7 +204,10 @@ impl DistillationPipeline {
 
     /// Apply temperature scaling to logits, converting to probabilities.
     pub fn temperature_scale(&self, logits: &[f64]) -> Vec<f64> {
-        let scaled: Vec<f64> = logits.iter().map(|&l| (l / self.config.temperature).exp()).collect();
+        let scaled: Vec<f64> = logits
+            .iter()
+            .map(|&l| (l / self.config.temperature).exp())
+            .collect();
         let sum: f64 = scaled.iter().sum();
         if sum == 0.0 {
             return vec![0.0; logits.len()];
@@ -223,9 +235,7 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
         curr[0] = i;
         for j in 1..=m {
             let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -342,7 +352,10 @@ mod tests {
         p.record(make_record(3, 1, 0.1, 3));
         let transfers = p.knowledge_transfers();
         assert_eq!(transfers.len(), 2);
-        let t42 = transfers.iter().find(|t| t.source == "L4" && t.target == "L2").unwrap();
+        let t42 = transfers
+            .iter()
+            .find(|t| t.source == "L4" && t.target == "L2")
+            .unwrap();
         assert!((t42.accuracy_gain - 0.7).abs() < 1e-10);
         assert_eq!(t42.samples_used, 2);
     }
