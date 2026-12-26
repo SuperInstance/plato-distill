@@ -1,9 +1,11 @@
 [package]
 name = "plato-distill"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Progressive knowledge distillation tracking for PLATO rooms"
-license = "Apache-2.0"
+license = "MIT"
+repository = "https://github.com/SuperInstance/plato-distill"
+exclude = ["memory/", "AGENT.md", ".github/"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// NaN is saved as `null` in JSON; read it back as NaN.
+fn number_or_nan<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
+}
+
+fn measured(loss: f64) -> bool {
+    loss.is_finite() && loss >= 0.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum TrendDirection {
     Improving,
@@ -15,6 +24,9 @@ pub struct DistillationRecord {
     pub input_tile: String,
     pub teacher_output: String,
     pub student_output: String,
+    /// Lower is better, 0.0 is a match. NaN, infinite or negative means the
+    /// step was not measured.
+    #[serde(deserialize_with = "number_or_nan")]
     pub loss: f64,
     pub timestamp: u64,
 }
@@ -43,6 +55,8 @@ impl Default for DistillationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DistillationStats {
     pub total_records: u64,
+    /// NaN when any record was not measured.
+    #[serde(deserialize_with = "number_or_nan")]
     pub avg_loss: f64,
     pub loss_trend: TrendDirection,
     pub samples_by_level: HashMap<u8, u64>,
@@ -63,6 +77,8 @@ impl Default for DistillationStats {
 pub struct KnowledgeTransfer {
     pub source: String,
     pub target: String,
+    /// First loss minus latest loss. NaN with fewer than two records.
+    #[serde(deserialize_with = "number_or_nan")]
     pub accuracy_gain: f64,
     pub samples_used: usize,
 }
@@ -84,7 +100,11 @@ impl DistillationPipeline {
     }
 
     pub fn record(&mut self, record: DistillationRecord) {
-        let loss = record.loss;
+        let loss = if measured(record.loss) {
+            record.loss
+        } else {
+            f64::NAN
+        };
         let to_level = record.to_level;
 
         self.stats.total_records += 1;
@@ -94,33 +114,39 @@ impl DistillationPipeline {
         *self.stats.samples_by_level.entry(to_level).or_insert(0) += 1;
 
         self.history.push(record);
+        self.stats.loss_trend = self.trend(10);
     }
 
+    /// Edit distance between the lowercased texts, divided by the longer
+    /// length in characters. NaN when both are empty.
     pub fn compute_loss(teacher: &str, student: &str) -> f64 {
-        if teacher.is_empty() && student.is_empty() {
-            return 0.0;
+        let teacher = teacher.to_lowercase();
+        let student = student.to_lowercase();
+        let max_len = teacher.chars().count().max(student.chars().count());
+        if max_len == 0 {
+            return f64::NAN;
         }
-        let max_len = teacher.len().max(student.len()) as f64;
-        if max_len == 0.0 {
-            return 0.0;
-        }
-        let teacher_lower = teacher.to_lowercase();
-        let student_lower = student.to_lowercase();
-        let distance = levenshtein_distance(&teacher_lower, &student_lower);
-        distance as f64 / max_len
+        levenshtein_distance(&teacher, &student) as f64 / max_len as f64
     }
 
+    /// Infinite when the student gives no probability to something the teacher
+    /// does. NaN for empty inputs, different lengths, or values that are not
+    /// finite and non-negative.
     pub fn compute_kl_divergence(teacher_probs: &[f64], student_probs: &[f64]) -> f64 {
-        let len = teacher_probs.len().min(student_probs.len());
-        let mut kl = 0.0;
-        for i in 0..len {
-            let p = teacher_probs[i];
-            let q = student_probs[i];
-            if p > 0.0 && q > 0.0 {
-                kl += p * (p / q).ln();
-            }
+        let valid = |v: &[f64]| v.iter().all(|&x| measured(x));
+        if teacher_probs.is_empty()
+            || teacher_probs.len() != student_probs.len()
+            || !valid(teacher_probs)
+            || !valid(student_probs)
+        {
+            return f64::NAN;
         }
-        kl
+        teacher_probs
+            .iter()
+            .zip(student_probs)
+            .filter(|(&p, _)| p > 0.0)
+            .map(|(&p, &q)| p * (p / q).ln())
+            .sum()
     }
 
     pub fn stats(&self) -> &DistillationStats {
@@ -138,6 +164,11 @@ impl DistillationPipeline {
         let first_half: f64 = recent[mid..].iter().sum::<f64>() / (w - mid) as f64;
         let second_half: f64 = recent[..mid].iter().sum::<f64>() / mid as f64;
 
+        // An unmeasured step is never reported as improving or stable.
+        if !recent.iter().all(|&l| measured(l)) {
+            return TrendDirection::Degrading;
+        }
+
         let diff = first_half - second_half;
         let threshold = 0.05 * first_half.max(0.01);
 
@@ -153,53 +184,74 @@ impl DistillationPipeline {
     pub fn best_student_for(&self, level: u8) -> Option<DistillationRecord> {
         self.history
             .iter()
-            .filter(|r| r.to_level == level)
-            .min_by(|a, b| a.loss.partial_cmp(&b.loss).unwrap_or(std::cmp::Ordering::Equal))
+            .filter(|r| r.to_level == level && measured(r.loss))
+            .min_by(|a, b| {
+                a.loss
+                    .partial_cmp(&b.loss)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .cloned()
     }
 
     pub fn knowledge_transfers(&self) -> Vec<KnowledgeTransfer> {
-        let mut transfers: HashMap<(u8, u8), (f64, usize)> = HashMap::new();
+        // (first loss, latest loss, count, all measured)
+        let mut transfers: HashMap<(u8, u8), (f64, f64, usize, bool)> = HashMap::new();
 
         for record in &self.history {
             let key = (record.from_level, record.to_level);
-            let entry = transfers.entry(key).or_insert((0.0, 0));
-            entry.0 += record.loss;
-            entry.1 += 1;
+            let entry = transfers
+                .entry(key)
+                .or_insert((record.loss, record.loss, 0, true));
+            entry.1 = record.loss;
+            entry.2 += 1;
+            entry.3 &= measured(record.loss);
         }
 
         transfers
             .into_iter()
-            .map(|((from, to), (total_loss, count))| {
-                let avg_loss = total_loss / count as f64;
-                let accuracy_gain = 1.0 - avg_loss;
-                KnowledgeTransfer {
+            .map(
+                |((from, to), (first, latest, count, all_measured))| KnowledgeTransfer {
                     source: format!("L{}", from),
                     target: format!("L{}", to),
-                    accuracy_gain,
+                    accuracy_gain: if all_measured && count > 1 {
+                        first - latest
+                    } else {
+                        f64::NAN
+                    },
                     samples_used: count,
-                }
-            })
+                },
+            )
             .collect()
     }
 
+    /// True when the last `min_samples` records for `level` (at least one) are
+    /// all measured and their mean loss is at most `threshold`.
     pub fn is_ready_for_promotion(&self, level: u8, threshold: f64) -> bool {
-        let count = self.stats.samples_by_level.get(&level).copied().unwrap_or(0);
-        if (count as usize) < self.config.min_samples {
-            return false;
-        }
-        self.best_student_for(level)
-            .map(|r| r.loss <= threshold)
-            .unwrap_or(false)
+        let needed = self.config.min_samples.max(1);
+        let recent: Vec<f64> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|r| r.to_level == level)
+            .take(needed)
+            .map(|r| r.loss)
+            .collect();
+        recent.len() == needed
+            && recent.iter().all(|&l| measured(l))
+            && recent.iter().sum::<f64>() / needed as f64 <= threshold
     }
 
-    /// Apply temperature scaling to logits, converting to probabilities.
+    /// Softmax of `logits / temperature`. All NaN when a logit is not finite
+    /// or the temperature is not a finite number above zero.
     pub fn temperature_scale(&self, logits: &[f64]) -> Vec<f64> {
-        let scaled: Vec<f64> = logits.iter().map(|&l| (l / self.config.temperature).exp()).collect();
-        let sum: f64 = scaled.iter().sum();
-        if sum == 0.0 {
-            return vec![0.0; logits.len()];
+        let t = self.config.temperature;
+        if !(t.is_finite() && t > 0.0 && logits.iter().all(|l| l.is_finite())) {
+            return vec![f64::NAN; logits.len()];
         }
+        // Subtract the largest first, so exp cannot overflow.
+        let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let scaled: Vec<f64> = logits.iter().map(|&l| ((l - max) / t).exp()).collect();
+        let sum: f64 = scaled.iter().sum();
         scaled.iter().map(|&v| v / sum).collect()
     }
 }
@@ -223,9 +275,7 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
         curr[0] = i;
         for j in 1..=m {
             let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            curr[j] = (prev[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev[j - 1] + cost);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -272,8 +322,8 @@ mod tests {
 
     #[test]
     fn test_loss_empty_strings() {
-        let loss = DistillationPipeline::compute_loss("", "");
-        assert_eq!(loss, 0.0);
+        // Nothing to compare is not a match.
+        assert!(DistillationPipeline::compute_loss("", "").is_nan());
     }
 
     #[test]
@@ -342,8 +392,12 @@ mod tests {
         p.record(make_record(3, 1, 0.1, 3));
         let transfers = p.knowledge_transfers();
         assert_eq!(transfers.len(), 2);
-        let t42 = transfers.iter().find(|t| t.source == "L4" && t.target == "L2").unwrap();
-        assert!((t42.accuracy_gain - 0.7).abs() < 1e-10);
+        let t42 = transfers
+            .iter()
+            .find(|t| t.source == "L4" && t.target == "L2")
+            .unwrap();
+        // The loss rose from 0.2 to 0.4.
+        assert!((t42.accuracy_gain + 0.2).abs() < 1e-10);
         assert_eq!(t42.samples_used, 2);
     }
 
