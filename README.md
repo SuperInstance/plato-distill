@@ -16,6 +16,8 @@ Knowledge distillation is like a master craftsman training an apprentice. The ma
 cargo add plato-distill
 ```
 
+The newest version number: see crates.io.
+
 ## Quick Start
 
 ```rust
@@ -77,12 +79,20 @@ DistillationPipeline::compute_kl_divergence(&teacher_probs, &student_probs);
 
 ## How It Works
 
-Loss is computed as normalized Levenshtein distance between teacher and student outputs. The trend detector splits recent history in half and compares average loss — if the recent half is significantly lower, trend is Improving. Temperature scaling applies softmax with a temperature parameter (higher = more uniform distribution).
+Loss is computed as normalized Levenshtein distance between teacher and student outputs. This compares spelling, not meaning. `top_k`, `teacher_level` and `student_level` are stored but not used.
+
+A loss that is NaN, infinite or negative means the step was not measured: it blocks promotion and makes the average NaN. Promotion uses the mean of the last `min_samples` records. `accuracy_gain` is the first loss minus the latest one. The trend detector splits recent history in half and compares average loss — if the recent half is significantly lower, trend is Improving. Temperature scaling applies softmax with a temperature parameter (higher = more uniform distribution).
 
 ## Testing
 
-20 tests: record creation, string loss, KL divergence, trend detection (improving/stable/degrading), best student selection, knowledge transfer aggregation, promotion readiness, temperature scaling, serialization.
+```bash
+cargo test
+```
+
+## Version history
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-Apache-2.0
+MIT
